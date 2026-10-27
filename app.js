@@ -1,6 +1,6 @@
 import * as pdfjs from './vendor/pdf.min.mjs';
 import { BILLING, license } from './license.js';
-import { FIELD_SETS, bestOf, nameFromUrl, normalise, pageText, sections } from './normalise.js';
+import { FIELD_SETS, PRICE_ROWS, bestOf, differs, nameFromUrl, normalise, pageText, pricePer, sections, toCsv } from './normalise.js';
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.mjs', import.meta.url).href;
 
@@ -51,6 +51,26 @@ const saveSynonyms = () => {
   } catch {} // site data blocked: nowhere to keep them
 };
 const taughtCount = () => Object.values(synonyms).flat().length;
+
+// Prices typed under the column heads, by file name (the same PDF dropped again gets its price back), and the one
+// currency symbol, kept in localStorage "prices" and "currency". Stored values are untrusted: pricePer() takes only a
+// positive number, and the symbol is shown as text.
+const load = (key, ok, fallback) => {
+  try {
+    const v = JSON.parse(localStorage.getItem(key));
+    return ok(v) ? v : fallback;
+  } catch {
+    return fallback; // site data blocked: this visit only
+  }
+};
+const save = (key, v) => {
+  try {
+    localStorage.setItem(key, JSON.stringify(v));
+  } catch {} // site data blocked: nowhere to keep it
+};
+const prices = load('prices', (v) => v && typeof v === 'object' && !Array.isArray(v), {});
+let currency = load('currency', (v) => typeof v === 'string', '');
+const priceOf = (p) => (Object.hasOwn(prices, p.file) ? prices[p.file] : '');
 // license.js calls these inside try/catch: localStorage throws in some private windows.
 const lic = license({ fetch, now: Date.now, storage: { get: (k) => localStorage.getItem(k), set: (k, v) => localStorage.setItem(k, v) } });
 let plan = { key: '', status: 'free' }; // lic's state
@@ -66,6 +86,23 @@ const tableType = () => products[0]?.type ?? 'battery';
 const key = (name) => name.replace(/^Dimensions .*/, 'Dimensions'); // "Dimensions W×D×H" = "Dimensions L×W×H"
 const valueOf = (p, f) => Object.entries(p.fields).find(([k]) => key(k) === key(f.name))?.[1];
 const variantOf = (p) => p.variants?.find((v) => v.fields === p.fields);
+// A cell as copied: the "Product name" row also names the variant shown ("G12R 625 W"); a row another type's product
+// doesn't have is empty.
+const copyText = (p, f) => {
+  const s = cellText(valueOf(p, f) ?? { value: '' }, f);
+  return f.name === 'Product name' && variantOf(p) ? `${s} ${variantOf(p).name}` : s;
+};
+// A tab or line break would split a cell. Text from a PDF starting with = + @ or "-x" would run as a formula in a
+// spreadsheet, so it gets a leading ' (temperatures like "-10–50" start with "-" and a digit).
+const safe = (c) => c.replace(/\s+/g, ' ').replace(/^(?:[=+@]|-(?!\d))/, "'$&");
+// The price row, when a column has a price: one pricePer() per column, in the table type's terms.
+const priceRow = () => {
+  const row = PRICE_ROWS[tableType()];
+  const results = products.map((p) => pricePer(tableType(), priceOf(p), p.fields));
+  return results.some(Boolean) ? { ...row, unit: currency ? `${currency}/${row.per}` : `per ${row.per}`, results } : null;
+};
+// With Differences only on, a row shows only when its columns differ.
+const shown = (values) => !$('diff').checked || differs(values);
 
 function addFiles(fileList) {
   const files = [...fileList]; // now: a drop's files and a cleared <input>'s list are gone later
@@ -187,16 +224,25 @@ function renderSynonyms() {
 function render() {
   $('empty').hidden = products.length > 0;
   $('workspace').hidden = !products.length;
-  $('copy').disabled = !products.length;
+  $('copy').disabled = $('csv').disabled = !products.length;
   if (!products.length) return;
   renderHead();
   renderBody();
   renderStrip();
 }
 
-// Each datasheet's column header: its name (in full on hover, with the file), maker, power class and remove.
+// Each datasheet's column header: its name (in full on hover, with the file), maker, power class or model, price and
+// remove; the corner has the currency symbol for every price. Typing a price redraws the body only, so focus stays.
+const KIND = { battery: 'Battery storage', solar: 'Solar modules', inverter: 'Inverters' };
 function renderHead() {
-  const corner = el('th', { scope: 'col' }, el('span', { className: 'corner', textContent: tableType() === 'solar' ? 'Solar modules' : 'Battery storage' }));
+  const symbol = el('input', { className: 'field', value: currency, maxLength: 4, autocomplete: 'off', spellcheck: false, placeholder: 'Currency',
+    ariaLabel: 'Currency symbol for prices' });
+  symbol.oninput = () => {
+    currency = symbol.value.trim();
+    save('currency', currency);
+    renderBody();
+  };
+  const corner = el('th', { scope: 'col' }, el('span', { className: 'corner', textContent: KIND[tableType()] }), symbol);
   $('thead').replaceChildren(el('tr', {}, corner, ...products.map((p, i) => {
     const remove = el('button', { type: 'button', className: 'icon-btn', textContent: '×', title: 'Remove', ariaLabel: `Remove ${p.name}` });
     remove.onclick = () => {
@@ -211,7 +257,7 @@ function renderHead() {
     if (p.variants?.length > 1) {
       // One option per power class. Picking one redraws the body only (best values can move to another column),
       // so focus stays on the select.
-      const pick = el('select', { className: 'pill', ariaLabel: `Power class of ${p.name}` },
+      const pick = el('select', { className: 'pill', ariaLabel: `${p.type === 'inverter' ? 'Model' : 'Power class'} of ${p.name}` },
         ...p.variants.map((v, j) => el('option', { value: j, textContent: v.name, selected: v.fields === p.fields })));
       pick.onchange = () => {
         p.fields = p.variants[pick.value].fields;
@@ -220,27 +266,53 @@ function renderHead() {
       };
       th.append(pick);
     }
+    const price = el('input', { className: 'field', type: 'number', min: 0, step: 'any', inputMode: 'decimal', value: priceOf(p), placeholder: 'Price',
+      ariaLabel: `Price of ${p.name}` });
+    price.oninput = () => {
+      if (price.value) prices[p.file] = price.value;
+      else delete prices[p.file];
+      save('prices', prices);
+      renderBody();
+    };
+    th.append(price);
     return th;
   })));
 }
 
-// The rows, one <tbody> per group under a full-width divider row. The hover text is the snippet the value was read
-// from, to check it against the sheet.
+// The rows, one <tbody> per group under a full-width divider row, the price row first; a group with no row shown is
+// left out. The hover text is the snippet the value was read from, to check it against the sheet.
 let bodies = [];
 const rowOf = new Map(); // field name -> its <tr>
+const group = (title) => el('tr', { className: 'group' }, el('th', { scope: 'rowgroup', colSpan: products.length + 1 }, el('span', { textContent: title })));
 function renderBody() {
   for (const b of bodies) b.remove();
   rowOf.clear();
-  bodies = sections(tableType()).map(([title, fields]) => el('tbody', {},
-    el('tr', { className: 'group' }, el('th', { scope: 'rowgroup', colSpan: products.length + 1 }, el('span', { textContent: title }))),
+  const price = priceRow();
+  const groups = sections(tableType()).map(([title, fields]) => [title, fields.filter((f) => shown(products.map((p) => valueOf(p, f))))]);
+  bodies = [
+    ...(price && shown(price.results) ? [el('tbody', {}, group('Price'), priceTr(price))] : []),
+    ...groups.filter(([, fields]) => fields.length).map(([title, fields]) => el('tbody', {}, group(title),
     ...fields.map((f) => {
       const best = bestOf(f, products.map((p) => valueOf(p, f)));
       const numeric = products.some((p) => typeof valueOf(p, f)?.value === 'number');
       const tr = el('tr', { className: numeric ? 'num' : '' }, el('th', { scope: 'row', textContent: f.name }), ...products.map((p, i) => cell(p, f, i, best[i])));
       rowOf.set(f.name, tr);
       return tr;
-    })));
+    })))];
   $('table').append(...bodies);
+}
+
+// Lower is best, with the best-value dot. The hover text says what the price was divided by.
+function priceTr({ name, unit, results }) {
+  const best = bestOf({ name, unit }, results.map((r) => r && { value: r.value, unit }));
+  return el('tr', { className: 'num' }, el('th', { scope: 'row', textContent: name }), ...products.map((p, i) => {
+    const r = results[i];
+    if (!r) return el('td', { className: 'na', textContent: '—', title: priceOf(p) ? `No ${PRICE_ROWS[tableType()].basis.join(' or ').toLowerCase()} to divide by` : 'No price' });
+    const v = p.fields[r.basis];
+    const by = `${priceOf(p)} ÷ ${v.value} ${v.unit} (${r.basis}${r.basis === 'Nominal energy' ? ': this datasheet gives no usable energy' : ''})`;
+    return el('td', { className: best[i] ? 'best' : '', title: by }, el('span', { className: 'v', textContent: String(r.value) }), el('span', { className: 'u', textContent: unit }),
+      ...(best[i] ? [el('span', { className: 'vh best-note', textContent: ' (best)' })] : []));
+  }));
 }
 
 // A value with its unit after it (Ah in a kWh row keeps its own), "n/a" where the other type has no such row, and a
@@ -276,15 +348,9 @@ function renderStrip() {
 
 $('copy').onclick = async () => {
   // The header row names the source files; the "Product name" row below it has the extracted names, with the
-  // variant shown ("G12R 625 W"). A row another type's product doesn't have is empty. Rows in the table's order.
-  const text = (p, f) => {
-    const s = cellText(valueOf(p, f) ?? { value: '' }, f);
-    return f.name === 'Product name' && variantOf(p) ? `${s} ${variantOf(p).name}` : s;
-  };
-  const rows = [['File', ...products.map((p) => p.file)], ...sections(tableType()).flatMap(([, fields]) => fields).map((f) => [rowLabel(f), ...products.map((p) => text(p, f))])];
-  // A tab or line break would split a cell. Text from a PDF starting with = + @ or "-x" would run as a
-  // formula in Sheets, so it gets a leading ' (temperatures like "-10–50" start with "-" and a digit).
-  const tsv = rows.map((r) => r.map((c) => c.replace(/\s+/g, ' ').replace(/^(?:[=+@]|-(?!\d))/, "'$&")).join('\t')).join('\n');
+  // variant shown. Every row, in the table's order.
+  const rows = [['File', ...products.map((p) => p.file)], ...sections(tableType()).flatMap(([, fields]) => fields).map((f) => [rowLabel(f), ...products.map((p) => copyText(p, f))])];
+  const tsv = rows.map((r) => r.map(safe).join('\t')).join('\n');
   try {
     await navigator.clipboard.writeText(tsv);
     toast('Copied. Paste into Google Sheets.');
@@ -292,7 +358,21 @@ $('copy').onclick = async () => {
     toast(`Copy failed: ${e.message}`, 'problem');
   }
 };
+// CSV: the table as shown (the price row, Differences only), a field and a unit column, then one per product.
+$('csv').onclick = () => {
+  const price = priceRow();
+  const rows = [
+    ['Field', 'Unit', ...products.map((p) => (variantOf(p) ? `${p.name} ${variantOf(p).name}` : p.name))],
+    ...(price && shown(price.results) ? [[price.name, price.unit, ...price.results.map((r) => (r ? String(r.value) : ''))]] : []),
+    ...sections(tableType()).flatMap(([, fields]) => fields).filter((f) => shown(products.map((p) => valueOf(p, f))))
+      .map((f) => [f.name, f.unit, ...products.map((p) => copyText(p, f))]),
+  ];
+  const url = URL.createObjectURL(new Blob([toCsv(rows.map((r) => r.map(safe)))], { type: 'text/csv;charset=utf-8' }));
+  el('a', { href: url, download: 'spec-comparison.csv' }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000); // after the download has surely started
+};
 $('best').onchange = (e) => $('table').classList.toggle('show-best', e.target.checked);
+$('diff').onchange = renderBody;
 
 // The whole page takes drops, so a near miss doesn't open the PDF in place of the table.
 const dragging = (on) => document.documentElement.classList.toggle('dragging', on);
@@ -434,7 +514,7 @@ function showPlan(s) {
   $('activate').hidden = !!s.key;
   $('remove').hidden = !s.key;
   if (pro) $('upsell').hidden = true;
-  $('drop-sub').textContent = `Battery storage or solar module PDFs, up to ${limit()} at a time, anywhere on this page.`;
+  $('drop-sub').textContent = `Battery storage, solar module or inverter PDFs, up to ${limit()} at a time, anywhere on this page.`;
   if (products.length) renderStrip(); // its count shows the limit
 }
 

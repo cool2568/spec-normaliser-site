@@ -1,4 +1,4 @@
-// Turns a battery or solar module datasheet's text into one value per canonical field, in canonical units.
+// Turns a battery, solar module or inverter datasheet's text into one value per canonical field, in canonical units.
 // Pure: no DOM. app.js and the Node tests both import it.
 //
 // Most datasheet PDFs store a spec table as all the labels, then all the values, so pdf.js's text order
@@ -9,16 +9,16 @@
 // to the number or in the label ("Nominal Capacity(Wh) 4800", "Usable capacity kWh 5.0").
 //
 // A solar module sheet describes several power classes in one table, one column each ("Maximum Power (Pmax)
-// 600 605 610 …"); normalise() turns those columns into variants.
+// 600 605 610 …"); normalise() turns those columns into variants, and so does an inverter sheet's one column per model.
 
 const H = '[^\\S\\n]*'; // spaces, never a line break: a value has to be on its label's line
 const NUM = '[-+]?\\d+(?:[.,]\\d+)*(?![.,]?\\d)'; // whole numbers only: never "8" out of "80"
 // Allowed between a label and its number: a footnote digit, stuck to the label ("efficiency3 %") or followed
 // by another number ("Cycle Life 1 3000 cycles", but "Max current 2 A 50 A" is 2), separators, commas,
-// comparators, footnote stars and #, symbols ("Module Efficiency η(%)", "of Current (Isc), α (%/°C)"), (asides),
+// comparators, footnote stars and # (with their number: "(VA)*2 3600"), symbols ("Module Efficiency η(%)", "of Current (Isc), α (%/°C)"), (asides),
 // [refs] and up to 6 whole words ("Weight of battery unit"), but not "and" or "or" right before the number: in
 // "1st year degradation and 0.55%" it is another figure's ("Number of cells and cell type 144" is fine).
-const GAP = `(?:\\d(?=\\s)|${H}\\d(?=[^\\S\\n]+\\d))?(?:${H}(?:[:|=≥≤><≈~/%°*#,αβγηß-]|\\([^)\\n]*\\)|\\[[^\\]\\n]*\\]|(?!(?:and|or)${H}[-+]?[\\d.])[a-z][\\w.&/-]*(?![\\w.&/-]))){0,6}?${H}`;
+const GAP = `(?:\\d(?=\\s)|${H}\\d(?=[^\\S\\n]+\\d))?(?:${H}(?:\\*\\d(?![\\d.,])|[:|=≥≤><≈~/%°*#,αβγηß-]|\\([^)\\n]*\\)|\\[[^\\]\\n]*\\]|(?!(?:and|or)${H}[-+]?[\\d.])[a-z][\\w.&/-]*(?![\\w.&/-]))){0,6}?${H}`;
 const FREE = '(?<!\\w)'; // a number stuck to a word is a footnote mark ("cycles5"), not a value
 const SIDE = '(?:[WDHLT]|width|depth|height|length|thickness)';
 const ORDER = `${SIDE}\\s?[xX×*/]\\s?${SIDE}\\s?[xX×*/]\\s?${SIDE}`; // "W x D x H", "(H/W/D)", "[W*D*H]", "L×W×T", "Length × Width × Height"
@@ -27,8 +27,8 @@ const NOT_USABLE = '(?<!(?:use?able|available)(?: \\w+)? )'; // "Nominal energy"
 // Unit spellings (lower case, no spaces or °) -> [canonical unit, factor]. Ah stays Ah: kWh would need the voltage.
 const UNITS = {
   wh: ['kWh', 1e-3], kwh: ['kWh', 1], mwh: ['kWh', 1e3], mah: ['Ah', 1e-3], ah: ['Ah', 1],
-  w: ['kW', 1e-3], kw: ['kW', 1], mw: ['kW', 1e3],
-  v: ['V', 1], vdc: ['V', 1], vcc: ['V', 1], kv: ['V', 1e3], a: ['A', 1], '%': ['%', 1], '%/year': ['%', 1], '%/yr': ['%', 1],
+  w: ['kW', 1e-3], kw: ['kW', 1], mw: ['kW', 1e3], wp: ['kW', 1e-3], kwp: ['kW', 1], va: ['kVA', 1e-3], kva: ['kVA', 1],
+  v: ['V', 1], vdc: ['V', 1], vcc: ['V', 1], vac: ['V', 1], db: ['dB', 1], 'db(a)': ['dB', 1], kv: ['V', 1e3], a: ['A', 1], '%': ['%', 1], '%/year': ['%', 1], '%/yr': ['%', 1],
   c: ['°C', 1], '%/c': ['%/°C', 1], '%/k': ['%/°C', 1], '%/': ['%/°C', 1], // "-0.30%/": the °C glyph lost
   cycle: ['cycles', 1], cycles: ['cycles', 1], times: ['cycles', 1], year: ['years', 1], years: ['years', 1], yr: ['years', 1], yrs: ['years', 1],
   kg: ['kg', 1], kgs: ['kg', 1], g: ['kg', 1e-3], t: ['kg', 1e3], lb: ['kg', 0.45359237], lbs: ['kg', 0.45359237],
@@ -129,7 +129,54 @@ export const SOLAR_FIELDS = [
   { ...shared('Certifications'), certs: SOLAR_CERTS },
 ];
 
-export const FIELD_SETS = { battery: FIELDS, solar: SOLAR_FIELDS };
+const INVERTER_CERTS = [
+  ['IEC 62109', /(?:IEC|EN) ?62109/], ['IEC 61727', /IEC ?61727/], ['IEC 62116', /IEC ?62116/], ['VDE-AR-N 4105', /VDE[\s-]?(?:AR[\s-]?N[\s-]?)?4105/],
+  ['EN 50549', /EN ?50549/], ['CEI 0-21', /CEI ?0-21/], ['AS 4777', /AS(?:\/NZS)? ?4777/], ['G98', /\bG98\b/], ['G99', /\bG99\b/],
+  ['UL 1741', /UL ?1741/], ['IS 16221', /\bIS ?16221/], ['CE', /\bCE\b/],
+];
+// Found anywhere, like certifications: an inverter sheet names its ports in several rows ("Communication with BMS", "… with Meter").
+const COMMS = [['Wi-Fi', /\bWi-?Fi\b|\bWLAN\b/i], ['Ethernet', /\bEthernet\b|\bLAN\b/], ['RS485', /\bRS[\s-]?485\b/i], ['CAN', /\bCAN\b/],
+  ['4G', /\b4G\b/], ['Bluetooth', /\bBluetooth\b/i], ['USB', /\bUSB\b/]];
+// "SMA Solar", not "SMA": the brands are matched as word starts, and "Smart" starts with SMA.
+const INVERTER_BRANDS = ['Huawei', 'Sungrow', 'GoodWe', 'Growatt', 'Deye', 'Fronius', 'SMA Solar', 'SolarEdge', 'Solis', 'Fox ESS', 'Victron',
+  'Enphase', 'Sofar', 'SolaX', 'Delta', 'Polycab', 'Havells', 'Luminous', 'Microtek', 'KSTAR', 'INVT', 'Sigenergy', 'Alpha ESS', 'Tesla'];
+const MAX = 'max(?:imum|\\.)?';
+const CHARGE_DISCHARGE = 'charg(?:e|ing)(?: and |/)discharg(?:e|ing)';
+const BATTERY_ROW = '(?:dc )?batter(?:y|ies)\\)?[^\\n]*\\n(?:[^\\n]*\\n){0,2}'; // a row up to 2 lines under a battery heading
+const perModel = (t, f) => series(t, f) ?? number(t, f); // one number per model, or one shared ("25/25" is no table row)
+
+// String and hybrid PV inverters. A sheet gives one column per model ("SUN2000 -2KTL-L1 -3KTL-L1 …"): rows with find:
+// perModel split into variants, named by the rated AC power ("5 kW"), as a module sheet's power classes are.
+export const INVERTER_FIELDS = [
+  { name: 'Product name', unit: '', find: (t) => modelCode(t) ?? productName(t) },
+  { ...shared('Manufacturer'), brands: INVERTER_BRANDS },
+  { name: 'Rated AC output power', unit: 'kW', find: perModel, units: ['MW|kVA|VA|kW|W'], labels: [`rated ac output(?: and ups)? power`, 'rated (?:ac )?output power', '(?:ac )?nominal (?:ac )?(?:output )?power', 'nominal apparent power output', 'rated (?:ac )?power'] },
+  { name: 'Max apparent power', unit: 'kVA', find: perModel, units: ['kVA|VA|kW|W'], labels: [`${MAX} (?:ac |output )?apparent power(?! from)`, `${MAX} ac output power`] },
+  { name: 'Max PV input power', unit: 'kW', find: perModel, units: ['kWp?|Wp?'], labels: [`(?:${MAX}|recommended)(?: ${MAX}| recommended)? (?:pv|dc) (?:input |array )?power`] },
+  { name: 'Max DC input voltage', unit: 'V', find: number, units: ['V ?dc|V'], unitless: true, labels: [`${MAX} (?:dc |pv )?input voltage`, `${MAX} (?:dc|pv) voltage`] },
+  { name: 'MPPT voltage range', unit: 'V', find: range, units: ['V ?dc|V'], labels: ['(?<!full (?:power|load) )mppt? (?:operating )?voltage range', 'mppt? range', `(?<!full (?:power|load) |batter(?:y|ies) )operating voltage range`] },
+  { name: 'MPPT count', unit: 'MPPTs', find: number, units: ['MPPTs?'], unitless: true, bare: `(${NUM})${H}MPPTs\\b`, labels: ['(?:no\\.?|number) of mppt?(?: trackers?|s)?', 'mppt? (?:trackers?|count|quantity)'] },
+  { name: 'Max input current per MPPT', unit: 'A', find: number, units: ['A'], labels: [`${MAX} (?:dc |pv )?input current(?: per mppt?(?: tracker)?)?`, `${MAX} (?:pv )?current per mppt?(?: tracker)?`, 'pv input current'] },
+  { name: 'Start-up voltage', unit: 'V', find: number, units: ['V ?dc|V'], labels: ['start[\\s-]?up (?:dc |input )?voltage', 'start(?:ing)? voltage'] },
+  { name: 'Nominal AC voltage', unit: 'V', find: number, units: ['V ?ac|V'], labels: ['(?:rated|nominal) (?:ac |grid )?(?:output )?voltage', 'nominal ac voltage'] },
+  { name: 'Phases', unit: '', find: phases },
+  { name: 'Max efficiency', unit: '%', find: perModel, units: ['%'], labels: [`${MAX} efficiency`] },
+  { name: 'European efficiency', unit: '%', find: perModel, units: ['%'], labels: ['euro(?:pe(?:an)?|\\.)?(?: weighted)? efficiency'] },
+  { name: 'Battery voltage range', unit: 'V', find: range, units: ['V ?dc|V'], labels: ['battery voltage range', `${BATTERY_ROW}(?:operating )?voltage range`] },
+  { name: 'Max battery charge/discharge current', unit: 'A', find: perModel, units: ['A'], labels: [`${MAX} (?:battery )?${CHARGE_DISCHARGE} current`, `${MAX} (?:battery )?(?:charg(?:e|ing)|discharg(?:e|ing)) current`, `${BATTERY_ROW}${MAX} (?:operating )?current`] },
+  { name: 'Max battery charge/discharge power', unit: 'kW', find: perModel, units: ['MW|kW|W'], labels: [`(?:${MAX}|continuous) (?:battery )?${CHARGE_DISCHARGE} power`, `${MAX} (?:battery )?discharg(?:e|ing) power`, `${MAX} (?:battery )?charg(?:e|ing) power`] },
+  { name: 'Battery type', unit: '', find: batteryType },
+  { name: 'Communication', unit: '', find: certifications, certs: COMMS },
+  shared('Operating temperature'),
+  { name: 'Noise', unit: 'dB', find: number, units: ['dB(?: ?\\(A\\))?'], labels: ['noise(?: emission| level)?', 'acoustic noise', 'sound (?:pressure )?level'] },
+  { ...shared('Dimensions W×D×H'), name: 'Dimensions W×H×D' },
+  shared('Weight'),
+  shared('IP rating'),
+  { name: 'Warranty', unit: 'years', find: number, units: ['years?|yrs?'], bare: `(${NUM})${H}-?${H}y(?:ea)?rs?${H}(?:limited${H})?(?:product${H})?warranty`, labels: ['(?:standard |product )?warranty'] },
+  { ...shared('Certifications'), certs: INVERTER_CERTS },
+];
+
+export const FIELD_SETS = { battery: FIELDS, solar: SOLAR_FIELDS, inverter: INVERTER_FIELDS };
 
 // The comparison table, shared by app.js and gen-compare.mjs: its row groups, in order, each keeping its fields in
 // field-set order. A field not named here still shows, under "Other", so a field added above can't go missing from
@@ -143,6 +190,16 @@ const GROUPS = {
     Mechanical: ['Weight', 'Dimensions W×D×H', 'IP rating'],
     'Warranty & certification': ['Design life or warranty', 'Certifications'],
   },
+  inverter: {
+    Identity: ['Product name', 'Manufacturer'],
+    'AC output': ['Rated AC output power', 'Max apparent power', 'Nominal AC voltage', 'Phases'],
+    'PV input': ['Max PV input power', 'Max DC input voltage', 'MPPT voltage range', 'MPPT count', 'Max input current per MPPT', 'Start-up voltage'],
+    Efficiency: ['Max efficiency', 'European efficiency'],
+    Battery: ['Battery voltage range', 'Max battery charge/discharge current', 'Max battery charge/discharge power', 'Battery type'],
+    General: ['Communication', 'Operating temperature', 'Noise'],
+    Mechanical: ['Dimensions W×H×D', 'Weight', 'IP rating'],
+    'Warranty & certification': ['Warranty', 'Certifications'],
+  },
   solar: {
     Identity: ['Product name', 'Manufacturer', 'Cell technology', 'Cell count'],
     'Electrical (STC)': ['Max power Pmax', 'Module efficiency', 'Vmp', 'Imp', 'Voc', 'Isc', 'Power tolerance', 'Max system voltage', 'Max series fuse', 'Bifaciality'],
@@ -153,7 +210,7 @@ const GROUPS = {
   },
 };
 
-/** The table's row groups for a type ('battery' or 'solar'): [title, fields] pairs, in order. */
+/** The table's row groups for a type ('battery', 'solar' or 'inverter'): [title, fields] pairs, in order. */
 export function sections(type) {
   const fields = FIELD_SETS[type];
   const groups = Object.entries(GROUPS[type]).map(([title, names]) => [title, fields.filter((f) => names.includes(f.name))]);
@@ -161,8 +218,8 @@ export function sections(type) {
   return rest.length ? [...groups, ['Other', rest]] : groups;
 }
 
-// Best value per row, scored so that higher wins: more energy, efficiency, power, cycles, warranty; less weight and
-// degradation; a temperature coefficient nearest zero.
+// Best value per row, scored so that higher wins: more energy, efficiency, power, cycles, warranty; less weight, noise,
+// degradation and price per unit; a temperature coefficient nearest zero.
 const more = (n) => n;
 const less = (n) => -n;
 const nearZero = (n) => -Math.abs(n);
@@ -170,7 +227,9 @@ const BEST = {
   'Nominal energy': more, 'Usable energy': more, 'Round-trip efficiency': more, 'Depth of discharge': more, 'Cycle life': more,
   'Design life or warranty': more, 'Max power Pmax': more, 'Module efficiency': more, 'Max power at NMOT/NOCT': more,
   Bifaciality: more, 'Product warranty': more, 'Power warranty': more,
-  Weight: less, 'First-year degradation': less, 'Annual degradation': less,
+  'Max efficiency': more, 'European efficiency': more, Warranty: more,
+  Weight: less, 'First-year degradation': less, 'Annual degradation': less, Noise: less,
+  'Price per usable kWh': less, 'Price per Wp': less, 'Price per kW AC': less,
   'Temperature coefficient of Pmax': nearZero, 'Temperature coefficient of Voc': nearZero,
 };
 
@@ -188,15 +247,64 @@ export function bestOf(f, values) {
   return known.length > 1 && known.some((x) => x !== top) ? s.map((x) => x === top) : [];
 }
 
+// Price per unit of what a product is bought for, per type: the row's name, its unit after the currency, and the rows it
+// divides by, in order (a battery sheet with no usable energy falls back to its nominal energy).
+export const PRICE_ROWS = {
+  battery: { name: 'Price per usable kWh', per: 'kWh', basis: ['Usable energy', 'Nominal energy'] },
+  solar: { name: 'Price per Wp', per: 'Wp', basis: ['Max power Pmax'] },
+  inverter: { name: 'Price per kW AC', per: 'kW', basis: ['Rated AC output power'] },
+};
+
+/**
+ * A product's price divided by its usable kWh (battery), Wp (solar) or rated AC kW (inverter), from its fields as
+ * normalise() gives them: `{ value, basis }`, basis being the row divided by. Only a value in that row's own unit
+ * counts (never Ah for kWh). null for a blank, zero or negative price, or nothing to divide by.
+ */
+export function pricePer(type, price, values) {
+  const n = typeof price === 'string' && price.trim() ? Number(price) : price;
+  if (typeof n !== 'number' || !(n > 0) || !PRICE_ROWS[type]) return null;
+  for (const basis of PRICE_ROWS[type].basis) {
+    const v = values?.[basis];
+    if (typeof v?.value === 'number' && v.value > 0 && v.unit === FIELD_SETS[type].find((f) => f.name === basis).unit) {
+      const x = n / v.value;
+      return { value: Number(x.toFixed(x < 1 ? 3 : 2)), basis };
+    }
+  }
+  return null;
+}
+
+/** Whether a row's values (one per column, as normalise() gives them, or undefined) are not all the same; blanks count as one value. */
+export function differs(values) {
+  return new Set(values.map((v) => (v == null || v.value === '' ? '' : JSON.stringify([v.value, v.unit])))).size > 1;
+}
+
+/** Rows of cells as CSV (RFC 4180): a cell with a comma, quote or line break quoted, quotes doubled, CRLF line ends, and a UTF-8 BOM so Excel reads ₹ and °C right. */
+export function toCsv(rows) {
+  const cell = (c) => {
+    const s = String(c ?? '');
+    return /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+  };
+  return `\uFEFF${rows.map((r) => r.map(cell).join(',')).join('\r\n')}\r\n`;
+}
+
 // Counted: a module sheet names Pmax, Voc and Isc in every table row, a battery sheet its kWh and cycles. A
 // battery with solar inputs (Powerwall 3) names Isc and Imp per MPPT too, so batteries, discharge and MPPTs count.
 const SOLAR_MARKS = /\bP\s?max\b|\bV\s?oc\b|\bI\s?sc\b|\bV\s?mpp?\b|\bI\s?mpp?\b|open[\s-]circuit|short[\s-]circuit current|module efficiency|\bN(?:OCT|MOT)\b|bi-?facial|half[\s-]cut|series fuse/gi;
 const BATTERY_MARKS = /\b[kM]?Wh\b|\bm?Ah\b|cycle life|depth of discharge|\bDoD\b|LiFePO|\bLFP\b|usable (?:energy|capacity)|round[\s-]?trip|\bBMS\b|\bbatter(?:y|ies)\b|discharg|\bMPPTs?\b/gi;
+// A hybrid inverter sheet has a battery section, so it counts many battery markers too; its PV input, grid output and
+// protection rows count more (2 to 8 on battery and module sheets, 21 to 25 on six inverter sheets).
+const INVERTER_MARKS = /\bMPP(?:T|s)?\b|MPP trackers?|\bAC output|grid[\s-]tied|on[\s-]grid|grid connection|\b(?:hybrid|string|PV|solar) inverter|anti[\s-]islanding|euro(?:pe(?:an)?)?(?: weighted)? efficiency|apparent power|power factor|\bTHD[iv]?\b|start[\s-]?up voltage|reverse polarity|surge protection|insulation (?:monitoring|resist)|PV (?:input|string)|DC input|max(?:imum|\.)? input voltage/gi;
 
-/** 'solar' when module markers (Pmax, Voc, Isc, module efficiency, NOCT…) outnumber battery ones (kWh, cycle life, DoD, battery, MPPT…), else 'battery'. */
+/**
+ * 'inverter' when inverter markers (MPPT, AC output, grid connection, anti-islanding, European efficiency…) outnumber
+ * both the others; else 'solar' when module markers (Pmax, Voc, Isc, module efficiency, NOCT…) outnumber battery ones
+ * (kWh, cycle life, DoD, battery, MPPT…); else 'battery'.
+ */
 export function detectType(text) {
   const count = (re) => String(text ?? '').match(re)?.length ?? 0;
-  return count(SOLAR_MARKS) > count(BATTERY_MARKS) ? 'solar' : 'battery';
+  const [solar, battery, inverter] = [SOLAR_MARKS, BATTERY_MARKS, INVERTER_MARKS].map(count);
+  if (inverter > battery && inverter > solar) return 'inverter';
+  return solar > battery ? 'solar' : 'battery';
 }
 
 /**
@@ -215,13 +323,17 @@ export function withSynonyms(custom) {
     if (!labels.length) return f;
     return f.labels ? { ...f, labels: [...labels, ...f.labels] } : { ...f, labels, find: (t) => restOfLine(t, { labels }) ?? f.find(t, f) };
   });
-  return { battery: merge(FIELDS), solar: merge(SOLAR_FIELDS) };
+  return Object.fromEntries(Object.entries(FIELD_SETS).map(([type, set]) => [type, merge(set)]));
 }
 
+// The row that names a variant: a module's power class by its STC Pmax ("625 W"), an inverter model by its rated AC power.
+const VARIANT_BY = { solar: 'Max power Pmax', inverter: 'Rated AC output power' };
+
 /**
- * A solar sheet also gets one variant per power class, named by its STC Pmax ("625 W"); `fields` is then the
- * highest-power variant's. `custom`: the user's labels, as for withSynonyms().
- * @returns {{ name: string, type: 'battery'|'solar', variants?: { name: string, fields: Fields }[], fields: Fields }}
+ * A solar sheet also gets one variant per power class, named by its STC Pmax ("625 W"), and an inverter sheet one per
+ * model, named by its rated AC power ("5 kW"); `fields` is then the highest-power variant's. `custom`: the user's
+ * labels, as for withSynonyms().
+ * @returns {{ name: string, type: 'battery'|'solar'|'inverter', variants?: { name: string, fields: Fields }[], fields: Fields }}
  * @typedef {Record<string, { value: number|string, unit: string, raw: string }>} Fields
  */
 export function normalise(text, fileName = '', custom = undefined) {
@@ -242,8 +354,9 @@ export function normalise(text, fileName = '', custom = undefined) {
   // 1011 35") are no classes.
   const counts = Object.values(fields).filter((f) => Array.isArray(f.value) && f.value.length > 1).map((f) => f.value.length);
   const classes = counts.reduce((a, b) => (counts.filter((n) => n === b).length > counts.filter((n) => n === a).length ? b : a), counts[0]);
-  const pmax = (fields['Max power Pmax'].value || []).slice(0, classes);
-  const variants = pmax.map((w, i) => ({ name: `${w} W`, fields: pick(i) }));
+  const by = fields[VARIANT_BY[type]];
+  const pmax = Array.isArray(by.value) ? by.value.slice(0, classes) : [];
+  const variants = pmax.map((w, i) => ({ name: `${w} ${by.unit}`, fields: pick(i) }));
   if (!variants.length) return { name, type, fields: pick(0) };
   return { name, type, variants, fields: variants[pmax.indexOf(Math.max(...pmax))].fields };
 }
@@ -347,31 +460,44 @@ const NMOT = /\bN(?:MOT|OCT)\b/i;
 // whose label doesn't name NMOT or NOCT, a table row (several numbers) before a one-number mention ("Module
 // efficiency up to 23.7 %" on page 1), and of a table that interleaves STC with NOCT or BNPI columns, the STC
 // ones. at: 'NMOT' takes the NOCT columns instead, or else the same row repeated after a mention of NMOT or NOCT
-// (a separate NMOT table further down), never one labelled STC (the next module family's).
+// (a separate NMOT table further down), never one labelled STC (the next module family's). A lone digit in a row of
+// numbers with units is a footnote mark ("5,000 W 4 6,000 W"). A row in a canonical unit (kW, kVA…) is converted to it,
+// as number() does, and keeps another unit it was printed in (kVA in a kW row); a module's W row stays as printed.
+const CANONICAL = new Set(Object.values(UNITS).map(([u]) => u));
 function series(t, f) {
   // Any V or A as a unit ("12.99V" in a row of amps is a typo, not the row's end), but "-0.29%/°C" is a
   // coefficient, never Voc.
   const n = `${FREE}${NUM}(?:${H}(?:${f.units[0]}|V|A))?(?![a-z]|${H}[%°/])`;
   const rows = matches(t, f, `(${GAP})(${n}(?:${H}(?:${n}|#))*)`);
-  const nums = (m) => m[2].match(new RegExp(`${NUM}|#`, 'g')).map((s) => (s === '#' ? undefined : toNumber(s)));
+  const tokens = (m) => [...m[2].matchAll(new RegExp(`(${NUM})(${H}(?:(${f.units[0]})|V|A)(?![a-z]))?|#`, 'gi'))];
+  const unitOfRow = (m) => {
+    const [unit, factor] = (CANONICAL.has(f.unit) && unitOf(tokens(m).find((x) => x[3])?.[3] ?? unitIn(t, m, f.units[0]) ?? '')) || [f.unit, 1];
+    return { unit, factor };
+  };
+  const nums = (m) => {
+    const all = tokens(m);
+    const { factor } = unitOfRow(m);
+    return all.filter((x, _, xs) => !(/^\d$/.test(x[1]) && !x[2] && xs.some((y) => y[2])))
+      .map((x) => (x[0] === '#' ? undefined : scale(toNumber(x[1]), factor)));
+  };
   const stcRows = rows.filter((m) => !NMOT.test(m[1]));
   const stc = stcRows.find((m) => nums(m).length > 1) ?? stcRows[0];
   if (!stc) return;
   const cols = COLUMNS.exec(t)?.[0].split(/\s+/);
   const columns = (re) => nums(stc).filter((_, i) => re.test(cols[i]));
   const split = cols?.length === nums(stc).length;
-  if (!f.at) return found(t, stc, split ? columns(/^STC$/i) : nums(stc), f.unit);
+  if (!f.at) return found(t, stc, split ? columns(/^STC$/i) : nums(stc), unitOfRow(stc).unit);
   if (split) return found(t, stc, columns(NMOT), f.unit);
   const m = rows.find((r) => r.index > stc.index && !/\bSTC\b/i.test(r[1]) && NMOT.test(t.slice(stc.index, r.index + r[0].length)));
   return m && found(t, m, nums(m), f.unit);
 }
 
 // "min–max" strings: voltage windows and temperatures (°F converted to °C). A sign may stand apart ("- 40°C to
-// + 85°C"), and "0<T<50°C" is a range too.
+// + 85°C"), and "0<T<50°C" and "-25 °C ... +60 °C" are ranges too.
 function range(t, f) {
   const u = `(${f.units[0]})?`;
   const n = `((?:[-+]${H})?${NUM})`;
-  for (const m of matches(t, f, `(${GAP})${FREE}${n}${H}${u}${H}(?:~|-|to|[<≤]${H}T${H}[<≤])${H}${n}${H}${u}(?![a-z])`)) {
+  for (const m of matches(t, f, `(${GAP})${FREE}${n}${H}${u}${H}(?:~|-|to|\\.{3}|[<≤]${H}T${H}[<≤])${H}${n}${H}${u}(?![a-z])`)) {
     const unit = m[5] ?? m[3] ?? unitIn(t, m, f.units[0]);
     if (!unit) continue; // "230/195-253 VAC" has no V the field accepts
     const conv = /f$/i.test(unit) ? (x) => +(((x - 32) * 5) / 9).toPrecision(5) : (x) => x;
@@ -381,13 +507,15 @@ function range(t, f) {
 }
 
 // Kept as printed, converted to mm; the order ("H×W×D") is added when the sheet states it, in the label
-// (letters or words: "Length × Width × Thickness") or on each side ("2382(L) × 1134(W) × 30(T)").
+// (letters or words: "Length × Width × Thickness") or on each side ("2382(L) × 1134(W) × 30(T)", "330W x 580H x232D").
+// Sides may be split by "/" too ("505/453/198mm").
+const SIDE_TAG = /(?<=\d[^\S\n]*\(?)[LWHDT](?![a-z])/g;
 function dimensions(t, f) {
-  const side = `(${NUM})${H}(${f.units[0]})?${H}(?:\\([LWHDT]\\)${H})?`;
-  for (const m of matches(t, f, `(${GAP})${FREE}${side}[x×*]${H}${side}[x×*]${H}${side}(?![a-z])`)) {
+  const side = `(${NUM})${H}(${f.units[0]})?${H}(?:\\(?[LWHDT]\\)?(?![a-z])${H})?`;
+  for (const m of matches(t, f, `(${GAP})${FREE}${side}[x×*/]${H}${side}[x×*/]${H}${side}(?![a-z])`)) {
     const [, factor] = unitOf(m[7] ?? m[5] ?? m[3] ?? unitIn(t, m, f.units[0]) ?? 'mm');
     const sides = [m[2], m[4], m[6]].map((s) => (factor === 1 ? toNumber(s) : Math.round(toNumber(s) * factor)));
-    const tags = m[0].match(/\([LWHDT]\)/g) ?? [];
+    const tags = m[0].slice(m.indices[1][1] - m.index).match(SIDE_TAG) ?? []; // after the label: "(W / H / D)" is the order's
     const named = m[0].match(new RegExp(`(?<![a-z])${ORDER}(?![a-z])`, 'i'))?.[0].split(/\s?[xX×*/]\s?/) ?? (tags.length === 3 ? tags : []);
     const order = named.map((s) => s.replace(/\W/g, '')[0].toUpperCase()).join('×');
     if (!sides.some(Number.isNaN)) return found(t, m, sides.join(' × ') + (order ? ` (${order})` : ''), f.unit);
@@ -459,14 +587,36 @@ function manufacturer(t, f) {
 }
 
 // The first line of page 1 that looks like a model name ("US5000", "Powerwall 3"): short, with a letter
-// and a digit, and not a URL, e-mail, year, version, a quantity like "38.4 kWh" or "storage of 51 kWh", a
+// and a digit, and not a bullet point, a URL, e-mail, year, version, a quantity like "38.4 kWh" or "storage of 51 kWh", a
 // percentage ("EFFICIENCY UPTO 21.5%"), a standard ("IS/IEC 61730"), a phone or registration number, or a
 // generic "LiFePO4 Battery Module".
 function productName(t) {
   const line = t.split('\f')[0].split('\n').map((s) => s.trim()).find((s) =>
     s.length <= 40 && s.split(' ').length <= 5 && /[a-z]/i.test(s) && /\d/.test(s)
-    && !/^[\d.,+-]|www\.|@|https?:|\b(?:19|20)\d\d\b|^v\d|LiFePO4?|%|\b(?:IEC|ISO|UL)\b|\d{5}|\d ?(?:[kM]?Wh?|V|m?Ah|kg|mm)\b/i.test(s));
+    && !/^[\d.,+·•-]|www\.|@|https?:|\b(?:19|20)\d\d\b|^v\d|LiFePO4?|%|\b(?:IEC|ISO|UL)\b|\d{5}|\d ?(?:[kM]?Wh?|V|m?Ah|kg|mm)\b/i.test(s));
   return line && { value: line, unit: '', raw: line };
+}
+
+// An inverter's model code, the first on any page: "SUN2000-2/3/3.68/4/4.6/5/6KTL-L1", "GW3600-EH", "SUN-3.6/5/6K-SG03LP1-EU":
+// capitals with a digit and a hyphen, never a standard ("IEC 62109-1", "VDE-AR-N-4105", "EN50549-1").
+const STANDARD = '(?:IEC|EN|UL|VDE|AS|NZS|NRS|CEI|DEWA|IS|UTE|RD|TOR|ABNT|G\\d)';
+function modelCode(t) {
+  const m = new RegExp(`(?<![\\w/.~-])(?!${STANDARD}[\\s/\\d-])(?=[\\w/.~-]*\\d)(?=[\\w/.~]*-\\w)[A-Z][\\w/.~-]*[A-Z\\d]`).exec(t);
+  return m && found(t, m, m[0], '');
+}
+
+// 1 or 3, as the sheet first says it: "Grid connection Single phase", "Three-phase", "3W+N+PE".
+function phases(t) {
+  const m = /\b(?:(single|1)|(three|3))[\s-]?phase|\b(3)W ?\+ ?N ?\+ ?PE\b/i.exec(t);
+  return m && found(t, m, m[1] ? 1 : 3, '');
+}
+
+// The battery chemistries a hybrid inverter takes, anywhere on its sheet: "Battery Type Lead-acid or Li-lon", "lithium/lead-acid".
+function batteryType(t) {
+  const lithium = /\bli(?:thium)?[\s-]?[il][o0]n\b|\blithium\b|LiFePO|\bLFP\b/i.exec(t); // "Li-lon": an l for the I
+  const lead = /\blead[\s-]?acid\b/i.exec(t);
+  const first = [lithium, lead].filter(Boolean).sort((a, b) => a.index - b.index)[0];
+  return first && found(t, first, [lithium && 'lithium', lead && 'lead-acid'].filter(Boolean).join(', '), '');
 }
 
 // A taught label on a field with no labels of its own: the rest of its line ("Model: SMILE-G3-BAT-10.1P").

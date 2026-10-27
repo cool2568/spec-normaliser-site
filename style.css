@@ -481,6 +481,10 @@ select.pill {
   cursor: pointer;
 }
 
+/* A column's price and the corner's currency symbol, under the heading. */
+thead .field { display: block; width: 100%; height: 28px; margin-top: var(--s-2); padding: 0 var(--s-2); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+thead th:first-child .field { width: 6.5rem; }
+
 /* Cells. A number row is right-aligned in tabular figures; the unit follows, smaller and muted. */
 tr.num > td { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 td[title] { cursor: help; }
@@ -673,6 +677,7 @@ th.product > .pill { display: inline-block; margin-top: var(--s-2); } /* the pow
   .count { margin-left: 0; }
   .divider { display: none; }
   .switch { margin-left: auto; }
+  .switch + .switch { margin-left: 0; }
   th.product { width: 12rem; }
   tbody th[scope="row"] { width: 8.5rem; min-width: 8.5rem; white-space: normal; }
   .toasts { right: var(--s-4); bottom: var(--s-4); }
