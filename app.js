@@ -1,8 +1,8 @@
-import * as pdfjs from './vendor/pdf.min.mjs';
+import * as pdfjs from './vendor/pdf.mjs';
 import { BILLING, license } from './license.js';
 import { FIELD_SETS, PRICE_ROWS, bestOf, differs, nameFromUrl, normalise, pageText, pricePer, sections, toCsv } from './normalise.js';
 
-pdfjs.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.mjs', import.meta.url).href;
+pdfjs.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.mjs', import.meta.url).href;
 
 const MAX = 10; // Pro and the free beta; the free version takes BILLING.freeLimit
 const $ = (id) => document.getElementById(id);
