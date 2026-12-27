@@ -80,11 +80,11 @@ const SOLAR_BRANDS = ['INOX Solar', 'Waaree', 'Adani', 'Tata Power', 'Vikram Sol
   'Saatvik', 'Emmvee', 'Polycab', 'Jakson', 'Navitas', 'Gautam Solar', 'Websol', 'LONGi', 'Jinko', 'JA Solar', 'Trina', 'Canadian Solar',
   'Risen', 'Astronergy', 'Tongwei', 'Aiko'];
 
-// The module's maximum power, never "Maximum power voltage", "Voltage at maximum power", "Voltage at Pmax", "V@Pmax"
-// or "Pmax tolerance".
+// The module's maximum power, also "PMPP" and a "P (W)" whose subscript "MAX" fell to the next line, never "Maximum
+// power voltage", "Voltage at maximum power", "Voltage at Pmax", "V@Pmax" or "Pmax tolerance".
 const PMAX = [
   '(?<!(?:voltage|current) at )(?:max(?:imum|\\.)?|rated|nominal|peak)(?: max(?:imum|\\.)?)? power(?: output)?(?! (?:voltage|current|point|tolerance|temp|warranty))',
-  '(?<!(?:tolerance|coefficient)[^\\w\\n]*(?:of )?|(?:voltage|current) at |[VI]@)P\\s?max(?! (?:tolerance|temp))',
+  '(?<!(?:tolerance|coefficient)[^\\w\\n]*(?:of )?|(?:voltage|current) at |[VI]@)P(?:\\s?m(?:ax|pp)|(?=[^\\S\\n]*\\(Wp?\\)))(?! (?:tolerance|temp))',
 ];
 // "Temperature coefficient of Pmax", "Pmax temperature coefficient", "Temp. coeff. (Pmax)", "Tc of Power (γ)", and
 // "coef cient" or "coe cient", as PDFs with a broken fi or ffi ligature print it.
@@ -143,14 +143,16 @@ const INVERTER_BRANDS = ['Huawei', 'Sungrow', 'GoodWe', 'Growatt', 'Deye', 'Fron
 const MAX = 'max(?:imum|\\.)?';
 const CHARGE_DISCHARGE = 'charg(?:e|ing)(?: and |/)discharg(?:e|ing)';
 const BATTERY_ROW = '(?:dc )?batter(?:y|ies)\\)?[^\\n]*\\n(?:[^\\n]*\\n){0,2}'; // a row up to 2 lines under a battery heading
-const perModel = (t, f) => series(t, f) ?? number(t, f); // one number per model, or one shared ("25/25" is no table row)
+// One number per model, or one shared ("25/25" is no table row). Its labels name different rows, most wanted first
+// ("Max. Discharging Power" before "Max. Charging Power"), so the first label's table row wins, not the first on the page.
+const perModel = (t, f) => series(t, f, true) ?? number(t, f);
 
 // String and hybrid PV inverters. A sheet gives one column per model ("SUN2000 -2KTL-L1 -3KTL-L1 …"): rows with find:
 // perModel split into variants, named by the rated AC power ("5 kW"), as a module sheet's power classes are.
 export const INVERTER_FIELDS = [
   { name: 'Product name', unit: '', find: (t) => modelCode(t) ?? productName(t) },
   { ...shared('Manufacturer'), brands: INVERTER_BRANDS },
-  { name: 'Rated AC output power', unit: 'kW', find: perModel, units: ['MW|kVA|VA|kW|W'], labels: [`rated ac output(?: and ups)? power`, 'rated (?:ac )?output power', '(?:ac )?nominal (?:ac )?(?:output )?power', 'nominal apparent power output', 'rated (?:ac )?power'] },
+  { name: 'Rated AC output power', unit: 'kW', find: perModel, units: ['MW|kVA|VA|kW|W'], labels: [`rated ac output(?: and ups)? power`, 'rated (?:ac )?output power', `(?<!${MAX} )ac output power`, '(?:ac )?nominal (?:ac )?(?:output )?power', 'nominal apparent power output', 'rated (?:ac )?power'] },
   { name: 'Max apparent power', unit: 'kVA', find: perModel, units: ['kVA|VA|kW|W'], labels: [`${MAX} (?:ac |output )?apparent power(?! from)`, `${MAX} ac output power`] },
   { name: 'Max PV input power', unit: 'kW', find: perModel, units: ['kWp?|Wp?'], labels: [`(?:${MAX}|recommended)(?: ${MAX}| recommended)? (?:pv|dc) (?:input |array )?power`] },
   { name: 'Max DC input voltage', unit: 'V', find: number, units: ['V ?dc|V'], unitless: true, labels: [`${MAX} (?:dc |pv )?input voltage`, `${MAX} (?:dc|pv) voltage`] },
@@ -408,7 +410,9 @@ function clean(text) {
     .replace(/\bN ?([MO]) ?([OC]) ?T\b/g, 'N$1$2T') // a column header spelt out "STC N O C T STC N O C T"
     // Degree signs as fonts really encode them: "°", "˚" (NFKC made it a space and U+030A), a raised "o"
     // ("0~55oC"), even "∞" ("-10 ∞C").
-    .replace(/(\d[^\S\n]*)(?:[°\u030a∞]|o(?=[^\S\n]*[CF]\b))[^\S\n]*([CF])\b/g, '$1°$2');
+    .replace(/(\d[^\S\n]*)(?:[°\u030a∞]|o(?=[^\S\n]*[CF]\b))[^\S\n]*([CF])\b/g, '$1°$2')
+    // A two-line label centred on its row of values ("Module" / "22.6% 22.8% …" / "Efficiency") back on one line.
+    .replace(/^([a-z]+(?: [a-z]+)?)\n(\d+(?:[.,]\d+)*%?(?: \d+(?:[.,]\d+)*%?)+)\n([a-z]+(?: [a-z]+)?)$/gim, '$1 $3 $2');
 }
 
 // A footnote ("* …", "[1] …", "(2) …", "3) …", "1. …") gives test conditions and exceptions, never the spec
@@ -453,23 +457,26 @@ function number(t, f) {
 // "STC NOCT STC NOCT …": a table that gives each power class a column per test condition (BNPI and BSTC are
 // bifacial ones).
 const COLUMNS = /\b(?:STC|NOCT|NMOT|BNPI|BSTC)(?:[^\S\n]+(?:STC|NOCT|NMOT|BNPI|BSTC))+\b/i;
-const NMOT = /\bN(?:MOT|OCT)\b/i;
+const NMOT = /\bN(?:MOT|OCT)(?![a-z])/i; // "NMOT2": a footnote mark stuck to it
 
 // All the numbers of a table row, one per power class: "Maximum Power (Pmax) 600.00 451.00 605.00 …",
-// "Pmax 570Wp 429Wp …"; "#" holds the place of a class the row has no value for. STC values only: the first row
-// whose label doesn't name NMOT or NOCT, a table row (several numbers) before a one-number mention ("Module
-// efficiency up to 23.7 %" on page 1), and of a table that interleaves STC with NOCT or BNPI columns, the STC
-// ones. at: 'NMOT' takes the NOCT columns instead, or else the same row repeated after a mention of NMOT or NOCT
-// (a separate NMOT table further down), never one labelled STC (the next module family's). A lone digit in a row of
-// numbers with units is a footnote mark ("5,000 W 4 6,000 W"). A row in a canonical unit (kW, kVA…) is converted to it,
-// as number() does, and keeps another unit it was printed in (kVA in a kW row); a module's W row stays as printed.
+// "Pmax 570Wp 429Wp …", "≥20.7 ≥20.9 …"; "#" holds the place of a class the row has no value for. STC values only:
+// a row whose label doesn't name NMOT or NOCT, a table row (several numbers) before a one-number mention ("Module
+// efficiency up to 23.7 %" on page 1), the first such row on the page whichever label found it (a rear-side gain or
+// NMOT table repeats the row further down: "Peak power, … Pmax(Wp) 400 415 …"), and of a table that interleaves STC
+// with NOCT or BNPI columns, the STC ones. at: 'NMOT' takes the NOCT columns instead, or else the same row repeated
+// after a mention of NMOT or NOCT (a separate NMOT table further down), never one labelled STC (the next module
+// family's). A lone digit in a row of numbers with units is a footnote mark ("5,000 W 4 6,000 W"). A row in a
+// canonical unit (kW, kVA…) is converted to it, as number() does, and keeps another unit it was printed in (kVA in a
+// kW row); a module's W row stays as printed.
 const CANONICAL = new Set(Object.values(UNITS).map(([u]) => u));
-function series(t, f) {
+function series(t, f, byLabel = false) {
   // Any V or A as a unit ("12.99V" in a row of amps is a typo, not the row's end), but "-0.29%/°C" is a
   // coefficient, never Voc.
   const n = `${FREE}${NUM}(?:${H}(?:${f.units[0]}|V|A))?(?![a-z]|${H}[%°/])`;
-  const rows = matches(t, f, `(${GAP})(${n}(?:${H}(?:${n}|#))*)`);
   const tokens = (m) => [...m[2].matchAll(new RegExp(`(${NUM})(${H}(?:(${f.units[0]})|V|A)(?![a-z]))?|#`, 'gi'))];
+  // A row that starts in a unit the field doesn't take is another quantity's ("for nominal power 550V" in a kW row).
+  const rows = matches(t, f, `(${GAP})(${n}(?:${H}(?:(?:[≥≤]${H})?${n}|#))*)`).filter((m) => !tokens(m)[0][2] || tokens(m)[0][3]);
   const unitOfRow = (m) => {
     const [unit, factor] = (CANONICAL.has(f.unit) && unitOf(tokens(m).find((x) => x[3])?.[3] ?? unitIn(t, m, f.units[0]) ?? '')) || [f.unit, 1];
     return { unit, factor };
@@ -481,14 +488,16 @@ function series(t, f) {
       .map((x) => (x[0] === '#' ? undefined : scale(toNumber(x[1]), factor)));
   };
   const stcRows = rows.filter((m) => !NMOT.test(m[1]));
-  const stc = stcRows.find((m) => nums(m).length > 1) ?? stcRows[0];
+  const table = stcRows.filter((m) => nums(m).length > 1);
+  const stc = (byLabel ? table[0] : table.reduce((a, b) => (b.index < a.index ? b : a), table[0])) ?? stcRows[0];
   if (!stc) return;
   const cols = COLUMNS.exec(t)?.[0].split(/\s+/);
   const columns = (re) => nums(stc).filter((_, i) => re.test(cols[i]));
   const split = cols?.length === nums(stc).length;
   if (!f.at) return found(t, stc, split ? columns(/^STC$/i) : nums(stc), unitOfRow(stc).unit);
   if (split) return found(t, stc, columns(NMOT), f.unit);
-  const m = rows.find((r) => r.index > stc.index && !/\bSTC\b/i.test(r[1]) && NMOT.test(t.slice(stc.index, r.index + r[0].length)));
+  const later = rows.filter((r) => r.index > stc.index && !/\bSTC\b/i.test(r[1]) && NMOT.test(t.slice(stc.index, r.index + r[0].length)));
+  const m = later.find((r) => nums(r).length > 1) ?? later[0];
   return m && found(t, m, nums(m), f.unit);
 }
 
@@ -586,23 +595,30 @@ function manufacturer(t, f) {
   return hits.length ? found(t, hits[0], brand, '') : undefined;
 }
 
-// The first line of page 1 that looks like a model name ("US5000", "Powerwall 3"): short, with a letter
-// and a digit, and not a bullet point, a URL, e-mail, year, version, a quantity like "38.4 kWh" or "storage of 51 kWh", a
-// percentage ("EFFICIENCY UPTO 21.5%"), a standard ("IS/IEC 61730"), a phone or registration number, or a
-// generic "LiFePO4 Battery Module".
+// The first line of page 1 that looks like a model name ("US5000", "Powerwall 3", a lone "72HL4-BDV"): short, with a
+// letter and a digit, and not a bullet point, an (aside), a URL, e-mail, year, version, a quantity like "38.4 kWh",
+// "storage of 51 kWh" or "warranty of 30 years", a percentage ("EFFICIENCY UPTO 21.5%"), a standard ("IS/IEC 61730"),
+// a phone or registration number, or a generic "LiFePO4 Battery Module". Cells split by " | " count as lines
+// ("ASB-7-AAA (AAA=350-370) | 72 Cells | 350-370 Wp"). When page 1 has none (its title in broken glyphs, or only
+// slogans), the first such line further on with a model code in it ("Neostar 2P AIKO-A-MAH54Mw"), its broken glyphs dropped.
 function productName(t) {
-  const line = t.split('\f')[0].split('\n').map((s) => s.trim()).find((s) =>
-    s.length <= 40 && s.split(' ').length <= 5 && /[a-z]/i.test(s) && /\d/.test(s)
-    && !/^[\d.,+·•-]|www\.|@|https?:|\b(?:19|20)\d\d\b|^v\d|LiFePO4?|%|\b(?:IEC|ISO|UL)\b|\d{5}|\d ?(?:[kM]?Wh?|V|m?Ah|kg|mm)\b/i.test(s));
+  const model = (s) => s.length <= 40 && s.split(' ').length <= 5 && /[a-z]/i.test(s) && /\d/.test(s)
+    && (/^\d[\w.]*-[\w.-]*$/.test(s) || !/^[\d.,+·•(-]/.test(s)) // a lone "72HL4-BDV" is a model code, not a quantity
+    && !/\b(?:19|20)\d\d\b|^v\d|LiFePO4?|%|\b(?:IEC|ISO|UL)(?:\b|\d)|\d{5}|\d ?(?:m?Ah|kg|mm)\b|\d[ -]?y(?:ea)?rs?\b/i.test(s)
+    && !/\d ?(?:[kKM]?W[hHp]?|V)\b/.test(s); // "54 MW", "4.8KWH", but not the "54Mw" in "MAH54Mw"
+  const lines = (page) => page.split('\n').flatMap((s) => (/www\.|@|https?:/.test(s) ? [] : s.split(' | ').map((c) => c.trim())));
+  const [first, ...rest] = t.split('\f');
+  const line = (lines(first).find(model) ?? lines(rest.join('\n')).find((s) => model(s) && /\b[A-Z]+\d+[A-Z]/.test(s)))?.replace(/[^\x20-\x7e\xa0-\u024f]/g, '').trim();
   return line && { value: line, unit: '', raw: line };
 }
 
 // An inverter's model code, the first on any page: "SUN2000-2/3/3.68/4/4.6/5/6KTL-L1", "GW3600-EH", "SUN-3.6/5/6K-SG03LP1-EU":
-// capitals with a digit and a hyphen, never a standard ("IEC 62109-1", "VDE-AR-N-4105", "EN50549-1").
+// capitals with a digit and a hyphen, never a standard ("IEC 62109-1", "VDE-AR-N-4105", "EN50549-1"), and without a title
+// word glued on by a lost space ("SG110CXMulti-MPPT" is SG110CX).
 const STANDARD = '(?:IEC|EN|UL|VDE|AS|NZS|NRS|CEI|DEWA|IS|UTE|RD|TOR|ABNT|G\\d)';
 function modelCode(t) {
   const m = new RegExp(`(?<![\\w/.~-])(?!${STANDARD}[\\s/\\d-])(?=[\\w/.~-]*\\d)(?=[\\w/.~]*-\\w)[A-Z][\\w/.~-]*[A-Z\\d]`).exec(t);
-  return m && found(t, m, m[0], '');
+  return m && found(t, m, m[0].replace(/(?<=\d[A-Z]*)[A-Z][a-z][\w/.~-]*$/, ''), '');
 }
 
 // 1 or 3, as the sheet first says it: "Grid connection Single phase", "Three-phase", "3W+N+PE".
